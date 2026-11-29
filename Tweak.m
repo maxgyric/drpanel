@@ -33,6 +33,7 @@ static uint32_t (*il2cpp_array_length)(Il2CppArray *);
 static Il2CppClass *(*il2cpp_object_get_class)(Il2CppObject *);
 static void *(*il2cpp_object_unbox)(Il2CppObject *);
 static Il2CppThread *(*il2cpp_thread_attach)(Il2CppDomain *);
+static const char *(*il2cpp_class_get_name)(Il2CppClass *);
 
 #define RESOLVE(name) do { name = dlsym(RTLD_DEFAULT, #name); if (!name) return NO; } while (0)
 
@@ -58,6 +59,7 @@ static BOOL ResolveAPI(void) {
     RESOLVE(il2cpp_object_get_class);
     RESOLVE(il2cpp_object_unbox);
     RESOLVE(il2cpp_thread_attach);
+    RESOLVE(il2cpp_class_get_name);
     return YES;
 }
 
@@ -273,6 +275,188 @@ static void ApplyTimeScale(void) {
     if (cur > 0.0f && fabsf(cur - optTimeScale) > 0.01f) SetTimeScale(optTimeScale);
 }
 
+#pragma mark - Diagnostics dump (скелет сусіда + колайдери рівня, для порту Delirium)
+
+typedef struct { float x, y, z; } V3;
+typedef struct { V3 center, extents; } Bounds3;
+
+static Il2CppClass *kComponent, *kTransform, *kAnimator, *kSMR, *kCollider, *kMeshCollider, *kMesh, *kGameObject, *kUObject;
+static const MethodInfo *mGetName, *mGetTransform, *mGetGameObject, *mGetLayer, *mChildCount, *mGetChild,
+                        *mLocalPos, *mPos, *mLossyScale, *mCompsInChildren, *mGetComponents, *mIsHuman, *mBoneT,
+                        *mSmrBones, *mSmrRoot, *mSharedMesh, *mVertCount, *mReadable, *mBounds, *mIsTrigger;
+
+static NSString *Str(Il2CppObject *s) {
+    if (!s) return @"(null)";
+    int32_t len = *(int32_t *)((char *)s + 2 * sizeof(void *));
+    if (len < 0 || len > 4096) return @"(?)";
+    return [NSString stringWithCharacters:(const unichar *)((char *)s + 2 * sizeof(void *) + 4) length:len];
+}
+static NSString *Name(Il2CppObject *o) { return o ? Str(Invoke(mGetName, o, NULL)) : @"(null)"; }
+static NSString *ClassName(Il2CppObject *o) { return o ? @(il2cpp_class_get_name(il2cpp_object_get_class(o))) : @"(null)"; }
+static V3 RetV3(Il2CppObject *b) { V3 v = {0, 0, 0}; if (b) v = *(V3 *)il2cpp_object_unbox(b); return v; }
+static int RetInt(Il2CppObject *b) { return b ? *(int32_t *)il2cpp_object_unbox(b) : 0; }
+static BOOL RetBool(Il2CppObject *b) { return b ? *(bool *)il2cpp_object_unbox(b) : NO; }
+static Il2CppObject *TypeOf(Il2CppClass *k) { return k ? il2cpp_type_get_object(il2cpp_class_get_type(k)) : NULL; }
+static const MethodInfo *M(Il2CppClass *k, const char *n, int argc) { return k ? il2cpp_class_get_method_from_name(k, n, argc) : NULL; }
+
+static BOOL InitDump(void) {
+    static BOOL done = NO;
+    if (done) return YES;
+    kUObject = FindClass("UnityEngine", "Object");
+    kComponent = FindClass("UnityEngine", "Component");
+    kTransform = FindClass("UnityEngine", "Transform");
+    kGameObject = FindClass("UnityEngine", "GameObject");
+    kAnimator = FindClass("UnityEngine", "Animator");
+    kSMR = FindClass("UnityEngine", "SkinnedMeshRenderer");
+    kCollider = FindClass("UnityEngine", "Collider");
+    kMeshCollider = FindClass("UnityEngine", "MeshCollider");
+    kMesh = FindClass("UnityEngine", "Mesh");
+    if (!kUObject || !kComponent || !kTransform) return NO;
+    mGetName = M(kUObject, "get_name", 0);
+    mGetTransform = M(kComponent, "get_transform", 0);
+    mGetGameObject = M(kComponent, "get_gameObject", 0);
+    mGetLayer = M(kGameObject, "get_layer", 0);
+    mChildCount = M(kTransform, "get_childCount", 0);
+    mGetChild = M(kTransform, "GetChild", 1);
+    mLocalPos = M(kTransform, "get_localPosition", 0);
+    mPos = M(kTransform, "get_position", 0);
+    mLossyScale = M(kTransform, "get_lossyScale", 0);
+    mCompsInChildren = FindMethodWithParam(kComponent, "GetComponentsInChildren", 2, "System.Type");
+    mGetComponents = FindMethodWithParam(kComponent, "GetComponents", 1, "System.Type");
+    mIsHuman = M(kAnimator, "get_isHuman", 0);
+    mBoneT = M(kAnimator, "GetBoneTransform", 1);
+    mSmrBones = M(kSMR, "get_bones", 0);
+    mSmrRoot = M(kSMR, "get_rootBone", 0);
+    mSharedMesh = M(kMeshCollider, "get_sharedMesh", 0);
+    mVertCount = M(kMesh, "get_vertexCount", 0);
+    mReadable = M(kMesh, "get_isReadable", 0);
+    mBounds = M(kCollider, "get_bounds", 0);
+    mIsTrigger = M(kCollider, "get_isTrigger", 0);
+    done = YES;
+    return YES;
+}
+
+static Il2CppArray *ComponentsInChildren(Il2CppObject *comp, Il2CppClass *k) {
+    if (!comp || !k || !mCompsInChildren) return NULL;
+    bool inactive = true;
+    void *args[] = { TypeOf(k), &inactive };
+    return (Il2CppArray *)Invoke(mCompsInChildren, comp, args);
+}
+
+static void DumpTree(NSMutableString *out, Il2CppObject *t, int depth, int *lines) {
+    if (!t || *lines > 700 || depth > 16) return;
+    V3 p = RetV3(Invoke(mLocalPos, t, NULL));
+    [out appendFormat:@"%@%@  (%.3f, %.3f, %.3f)\n", [@"" stringByPaddingToLength:depth * 2 withString:@" " startingAtIndex:0],
+                      Name(t), p.x, p.y, p.z];
+    (*lines)++;
+    int n = RetInt(Invoke(mChildCount, t, NULL));
+    for (int i = 0; i < n; i++) {
+        void *args[] = { &i };
+        DumpTree(out, Invoke(mGetChild, t, args), depth + 1, lines);
+    }
+}
+
+static NSString *BuildDump(void) {
+    if (!gReady || !InitDump()) return nil;
+    NSMutableString *o = [NSMutableString stringWithString:@"DRPanel dump (Dark Riddle)\n\n"];
+
+    Il2CppArray *ns = FindAll(gNeighborType);
+    uint32_t nn = ns ? il2cpp_array_length(ns) : 0;
+    [o appendFormat:@"Neighbors: %u\n", nn];
+    for (uint32_t i = 0; i < nn && i < 3; i++) {
+        Il2CppObject *nb = ArrayItems(ns)[i];
+        Il2CppObject *tr = Invoke(mGetTransform, nb, NULL);
+        V3 pos = RetV3(Invoke(mPos, tr, NULL)), sc = RetV3(Invoke(mLossyScale, tr, NULL));
+        [o appendFormat:@"\n=== Neighbor #%u: %@ (class %@) level=%@\npos (%.2f, %.2f, %.2f) scale (%.3f, %.3f, %.3f)\n",
+                        i, Name(nb), ClassName(nb), Str(GetObjField(nb, "_currentLevelName")),
+                        pos.x, pos.y, pos.z, sc.x, sc.y, sc.z];
+
+        void *a1[] = { TypeOf(kComponent) };
+        Il2CppArray *comps = (Il2CppArray *)Invoke(mGetComponents, nb, a1);
+        [o appendString:@"Components on root:"];
+        for (uint32_t c = 0; comps && c < il2cpp_array_length(comps); c++) [o appendFormat:@" %@", ClassName(ArrayItems(comps)[c])];
+
+        Il2CppArray *anims = ComponentsInChildren(nb, kAnimator);
+        for (uint32_t a = 0; anims && a < il2cpp_array_length(anims); a++) {
+            Il2CppObject *an = ArrayItems(anims)[a];
+            BOOL human = RetBool(Invoke(mIsHuman, an, NULL));
+            [o appendFormat:@"\n\nAnimator '%@' humanoid=%d\n", Name(Invoke(mGetGameObject, an, NULL)), human];
+            if (!human) continue;
+            int ids[] = {0,1,2,3,4,5,6,7,8,54,9,10,11,12,13,14,15,16,17,18,19,20};
+            const char *names[] = {"Hips","LUpperLeg","RUpperLeg","LLowerLeg","RLowerLeg","LFoot","RFoot","Spine","Chest",
+                                   "UpperChest","Neck","Head","LShoulder","RShoulder","LUpperArm","RUpperArm","LLowerArm",
+                                   "RLowerArm","LHand","RHand","LToes","RToes"};
+            for (int b = 0; b < 22; b++) {
+                int id = ids[b];
+                void *args[] = { &id };
+                Il2CppObject *bt = Invoke(mBoneT, an, args);
+                [o appendFormat:@"  %-10s -> %@\n", names[b], bt ? Name(bt) : @"-"];
+            }
+        }
+
+        Il2CppArray *smrs = ComponentsInChildren(nb, kSMR);
+        for (uint32_t s = 0; smrs && s < il2cpp_array_length(smrs); s++) {
+            Il2CppObject *smr = ArrayItems(smrs)[s];
+            Il2CppArray *bones = (Il2CppArray *)Invoke(mSmrBones, smr, NULL);
+            uint32_t bc = bones ? il2cpp_array_length(bones) : 0;
+            [o appendFormat:@"\nSkinnedMeshRenderer '%@' root=%@ bones=%u:", Name(smr), Name(Invoke(mSmrRoot, smr, NULL)), bc];
+            for (uint32_t b = 0; b < bc; b++) [o appendFormat:@"%@%@", b % 6 ? @", " : @"\n  ", Name(ArrayItems(bones)[b])];
+        }
+
+        Il2CppArray *cols = ComponentsInChildren(nb, kCollider);
+        [o appendString:@"\n\nColliders on neighbor:"];
+        for (uint32_t c = 0; cols && c < il2cpp_array_length(cols); c++) {
+            Il2CppObject *col = ArrayItems(cols)[c];
+            [o appendFormat:@"\n  %@ on %@ trigger=%d", ClassName(col), Name(col), RetBool(Invoke(mIsTrigger, col, NULL))];
+        }
+
+        [o appendString:@"\n\nHierarchy (local positions):\n"];
+        int lines = 0;
+        DumpTree(o, tr, 0, &lines);
+    }
+
+    // Рівень: скільки колайдерів, яких типів, чи читаються меші (Delirium потрібні трикутники)
+    Il2CppArray *all = FindAll(TypeOf(kCollider));
+    uint32_t ac = all ? il2cpp_array_length(all) : 0;
+    NSMutableDictionary<NSString *, NSNumber *> *byType = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSNumber *> *byLayer = [NSMutableDictionary dictionary];
+    long verts = 0; int readable = 0, unreadable = 0, triggers = 0;
+    V3 mn = {1e9, 1e9, 1e9}, mx = {-1e9, -1e9, -1e9};
+    for (uint32_t i = 0; i < ac; i++) {
+        Il2CppObject *col = ArrayItems(all)[i];
+        NSString *cn = ClassName(col);
+        byType[cn] = @(byType[cn].intValue + 1);
+        if (RetBool(Invoke(mIsTrigger, col, NULL))) { triggers++; continue; }
+        NSNumber *layer = @(RetInt(Invoke(mGetLayer, Invoke(mGetGameObject, col, NULL), NULL)));
+        byLayer[layer] = @(byLayer[layer].intValue + 1);
+        Il2CppObject *bb = Invoke(mBounds, col, NULL);
+        if (bb) {
+            Bounds3 b = *(Bounds3 *)il2cpp_object_unbox(bb);
+            mn.x = fminf(mn.x, b.center.x - b.extents.x); mx.x = fmaxf(mx.x, b.center.x + b.extents.x);
+            mn.y = fminf(mn.y, b.center.y - b.extents.y); mx.y = fmaxf(mx.y, b.center.y + b.extents.y);
+            mn.z = fminf(mn.z, b.center.z - b.extents.z); mx.z = fmaxf(mx.z, b.center.z + b.extents.z);
+        }
+        if ([cn isEqualToString:@"MeshCollider"]) {
+            Il2CppObject *mesh = Invoke(mSharedMesh, col, NULL);
+            if (mesh) {
+                verts += RetInt(Invoke(mVertCount, mesh, NULL));
+                if (RetBool(Invoke(mReadable, mesh, NULL))) readable++; else unreadable++;
+            }
+        }
+    }
+    [o appendFormat:@"\n\n=== Level colliders: %u (triggers %d)\nBy type: %@\nBy layer (solid): %@\n"
+                     "MeshCollider meshes: readable %d, not readable %d, vertices %ld\n"
+                     "Solid bounds: min (%.1f, %.1f, %.1f) max (%.1f, %.1f, %.1f)\n",
+                     ac, triggers, byType, byLayer, readable, unreadable, verts, mn.x, mn.y, mn.z, mx.x, mx.y, mx.z];
+
+    Il2CppArray *players = FindAll(gPlayerType);
+    if (players && il2cpp_array_length(players) > 0) {
+        V3 pp = RetV3(Invoke(mPos, Invoke(mGetTransform, ArrayItems(players)[0], NULL), NULL));
+        [o appendFormat:@"Player pos (%.2f, %.2f, %.2f)\n", pp.x, pp.y, pp.z];
+    }
+    return o;
+}
+
 #pragma mark - UI
 
 @interface DRPassWindow : UIWindow @end
@@ -441,12 +625,38 @@ static void ApplyTimeScale(void) {
     [self.controls addObject:reset];
     y += 40;
 
+    UIButton *dump = [UIButton buttonWithType:UIButtonTypeSystem];
+    dump.frame = CGRectMake(14, y, 252, 32);
+    dump.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+    dump.layer.cornerRadius = 8;
+    [dump setTitle:@"Зняти скелет сусіда (лог)" forState:UIControlStateNormal];
+    [dump setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [dump addTarget:self action:@selector(dumpTapped) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:dump];
+    [self.controls addObject:dump];
+    y += 40;
+
     self.status = [self label:@"Очікую запуск гри…" frame:CGRectMake(14, y, 252, 20) size:12 bold:NO];
     self.status.textColor = [UIColor colorWithWhite:0.7 alpha:1];
     [p addSubview:self.status];
     y += 28;
 
-    CGRect f = p.frame; f.size.height = y; p.frame = f;
+    // Якщо панель не влазить по висоті (альбомна орієнтація), вміст під заголовком прокручується.
+    CGFloat maxH = root.bounds.size.height - 40;
+    if (maxH > 200 && y > maxH) {
+        UIScrollView *sv = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 40, 280, maxH - 40)];
+        sv.contentSize = CGSizeMake(280, y - 40);
+        sv.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+        for (UIView *v in [p.subviews copy]) {
+            if (v == header) continue;
+            [v removeFromSuperview];
+            v.frame = CGRectOffset(v.frame, 0, -40);
+            [sv addSubview:v];
+        }
+        [p addSubview:sv];
+        y = maxH;
+    }
+    CGRect f = p.frame; f.origin.y = 20; f.size.height = y; p.frame = f;
     p.hidden = YES;
     [root addSubview:p];
     self.panel = p;
@@ -467,6 +677,19 @@ static void ApplyTimeScale(void) {
     if (s.tag == 6) optTimeScale = v;
     UILabel *l = (UILabel *)[self.panel viewWithTag:1000 + s.tag];
     l.text = [NSString stringWithFormat:@"%@: x%.2f", l.accessibilityHint, v];
+}
+
+- (void)dumpTapped {
+    NSString *text = BuildDump();
+    if (!text) { self.status.text = @"Гра ще не готова"; return; }
+    if ([text containsString:@"Neighbors: 0"]) self.status.text = @"Сусіда не знайдено — зайди в рівень";
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"drpanel-dump.txt"];
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    UIActivityViewController *av = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    av.popoverPresentationController.sourceView = self.panel;
+    av.popoverPresentationController.sourceRect = self.panel.bounds;
+    [self.window.rootViewController presentViewController:av animated:YES completion:nil];
 }
 
 - (void)resetTapped {
