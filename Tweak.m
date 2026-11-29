@@ -275,6 +275,30 @@ static void ApplyTimeScale(void) {
     if (cur > 0.0f && fabsf(cur - optTimeScale) > 0.01f) SetTimeScale(optTimeScale);
 }
 
+#pragma mark - Delirium (libdelirium_ios.a, GPL-3.0, з maxgyric/delirium-ios)
+
+extern int nm_version(void);
+extern int nm_rig_check(int bones, const int *parents, const float *rest, const int *map, char *buf, int len);
+extern int nm_rig_joints(int bones, const int *parents, const float *rest, int *map, float *joints);
+extern int nm_last_error(char *buf, int len);
+
+// Кістки Biped сусіда -> частини тіла Delirium (0 hips … 20 right hand). Решта кісток: -1.
+static int BipedPart(NSString *n) {
+    static NSDictionary<NSString *, NSNumber *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{ @"BipSpine": @0,
+                 @"BipLThigh": @1, @"BipLCalf": @2, @"BipLFoot": @3,
+                 @"BipRThigh": @4, @"BipRCalf": @5, @"BipRFoot": @6,
+                 @"BipSpine2": @7, @"BipSpine3": @8, @"BipSpine4": @10,
+                 @"BipNeck": @11, @"BipHead": @12, @"BipHeadSkin": @12,
+                 @"BipLClavicle": @13, @"BipLUpperArm": @14, @"BipLForearm": @15, @"BipLHand": @16,
+                 @"BipRClavicle": @17, @"BipRUpperArm": @18, @"BipRForearm": @19, @"BipRHand": @20 };
+    });
+    NSNumber *p = map[n];
+    return p ? p.intValue : -1;
+}
+
 #pragma mark - Diagnostics dump (скелет сусіда + колайдери рівня, для порту Delirium)
 
 typedef struct { float x, y, z; } V3;
@@ -283,7 +307,8 @@ typedef struct { V3 center, extents; } Bounds3;
 static Il2CppClass *kComponent, *kTransform, *kAnimator, *kSMR, *kCollider, *kMeshCollider, *kMesh, *kGameObject, *kUObject;
 static const MethodInfo *mGetName, *mGetTransform, *mGetGameObject, *mGetLayer, *mChildCount, *mGetChild,
                         *mLocalPos, *mPos, *mLossyScale, *mCompsInChildren, *mGetComponents, *mIsHuman, *mBoneT,
-                        *mSmrBones, *mSmrRoot, *mSharedMesh, *mVertCount, *mReadable, *mBounds, *mIsTrigger;
+                        *mSmrBones, *mSmrRoot, *mSharedMesh, *mVertCount, *mReadable, *mBounds, *mIsTrigger,
+                        *mL2W, *mSmrMesh, *mBindposes;
 
 static NSString *Str(Il2CppObject *s) {
     if (!s) return @"(null)";
@@ -332,6 +357,9 @@ static BOOL InitDump(void) {
     mReadable = M(kMesh, "get_isReadable", 0);
     mBounds = M(kCollider, "get_bounds", 0);
     mIsTrigger = M(kCollider, "get_isTrigger", 0);
+    mL2W = M(kTransform, "get_localToWorldMatrix", 0);
+    mSmrMesh = M(kSMR, "get_sharedMesh", 0);
+    mBindposes = M(kMesh, "get_bindposes", 0);
     done = YES;
     return YES;
 }
@@ -354,6 +382,102 @@ static void DumpTree(NSMutableString *out, Il2CppObject *t, int depth, int *line
         void *args[] = { &i };
         DumpTree(out, Invoke(mGetChild, t, args), depth + 1, lines);
     }
+}
+
+// Matrix4x4 у пам'яті Unity: 16 float по стовпцях (m[col*4 + row]).
+typedef struct { float m[16]; } M4;
+
+static M4 MMul(M4 a, M4 b) {
+    M4 r;
+    for (int c = 0; c < 4; c++)
+        for (int w = 0; w < 4; w++) {
+            float s = 0;
+            for (int k = 0; k < 4; k++) s += a.m[k * 4 + w] * b.m[c * 4 + k];
+            r.m[c * 4 + w] = s;
+        }
+    return r;
+}
+
+// Обернена до афінної матриці (3x3 + зсув).
+static M4 MInvAffine(M4 a) {
+    float *m = a.m;
+    float a00 = m[0], a10 = m[1], a20 = m[2], a01 = m[4], a11 = m[5], a21 = m[6], a02 = m[8], a12 = m[9], a22 = m[10];
+    float det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+    M4 r = {{0}};
+    if (fabsf(det) < 1e-12f) { r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1; return r; }
+    float id = 1.0f / det;
+    float i00 = (a11 * a22 - a12 * a21) * id, i01 = (a02 * a21 - a01 * a22) * id, i02 = (a01 * a12 - a02 * a11) * id;
+    float i10 = (a12 * a20 - a10 * a22) * id, i11 = (a00 * a22 - a02 * a20) * id, i12 = (a02 * a10 - a00 * a12) * id;
+    float i20 = (a10 * a21 - a11 * a20) * id, i21 = (a01 * a20 - a00 * a21) * id, i22 = (a00 * a11 - a01 * a10) * id;
+    float tx = m[12], ty = m[13], tz = m[14];
+    r.m[0] = i00; r.m[1] = i10; r.m[2] = i20;
+    r.m[4] = i01; r.m[5] = i11; r.m[6] = i21;
+    r.m[8] = i02; r.m[9] = i12; r.m[10] = i22;
+    r.m[12] = -(i00 * tx + i01 * ty + i02 * tz);
+    r.m[13] = -(i10 * tx + i11 * ty + i12 * tz);
+    r.m[14] = -(i20 * tx + i21 * ty + i22 * tz);
+    r.m[15] = 1;
+    return r;
+}
+
+static M4 RetM4(Il2CppObject *b) { M4 r = {{0}}; if (b) r = *(M4 *)il2cpp_object_unbox(b); return r; }
+
+// Перевірка карти кісток самою бібліотекою Delirium (nm_rig_check / nm_rig_joints) на bind pose сусіда.
+static void AppendRigReport(NSMutableString *o, Il2CppObject *neighbor) {
+    [o appendFormat:@"\n\n=== Delirium rig check (lib v%d)\n", nm_version()];
+    Il2CppArray *smrs = ComponentsInChildren(neighbor, kSMR);
+    if (!smrs || il2cpp_array_length(smrs) == 0) { [o appendString:@"no SkinnedMeshRenderer\n"]; return; }
+    Il2CppObject *smr = ArrayItems(smrs)[0];
+    Il2CppArray *smrBones = (Il2CppArray *)Invoke(mSmrBones, smr, NULL);
+    Il2CppObject *mesh = Invoke(mSmrMesh, smr, NULL);
+    Il2CppArray *poses = mesh ? (Il2CppArray *)Invoke(mBindposes, mesh, NULL) : NULL;
+    if (!smrBones || !poses) { [o appendString:@"no bones or bindposes\n"]; return; }
+    M4 smrL2W = RetM4(Invoke(mL2W, Invoke(mGetTransform, smr, NULL), NULL));
+    M4 *poseData = (M4 *)ArrayItems(poses);
+    uint32_t np = il2cpp_array_length(poses), nb = il2cpp_array_length(smrBones);
+
+    // Hips = BipSpine; кістки під ним у порядку обходу в глибину (батьки перед дітьми), як у мосту Delirium.
+    Il2CppObject *hips = NULL;
+    for (uint32_t i = 0; i < nb; i++)
+        if ([Name(ArrayItems(smrBones)[i]) isEqualToString:@"BipSpine"]) { hips = ArrayItems(smrBones)[i]; break; }
+    if (!hips) { [o appendString:@"BipSpine not found\n"]; return; }
+    Il2CppArray *tr = ComponentsInChildren(hips, kTransform);
+    uint32_t n = tr ? il2cpp_array_length(tr) : 0;
+    if (n == 0) return;
+    Il2CppObject **bones = ArrayItems(tr);
+
+    Il2CppObject *parentOf = NULL;
+    const MethodInfo *mParent = M(kTransform, "get_parent", 0);
+    int *parents = calloc(n, sizeof(int)), *parts = calloc(n, sizeof(int));
+    float *places = calloc(n * 3, sizeof(float));
+    int bindFound = 0;
+    for (uint32_t b = 0; b < n; b++) {
+        parentOf = Invoke(mParent, bones[b], NULL);
+        parents[b] = -1;
+        if (b > 0) for (uint32_t q = 0; q < b; q++) if (bones[q] == parentOf) { parents[b] = (int)q; break; }
+        parts[b] = BipedPart(Name(bones[b]));
+        // Bind pose: SMR.localToWorld * inverse(bindpose[i]); інакше — поточна поза.
+        M4 w = RetM4(Invoke(mL2W, bones[b], NULL));
+        for (uint32_t i = 0; i < nb && i < np; i++)
+            if (ArrayItems(smrBones)[i] == bones[b]) { w = MMul(smrL2W, MInvAffine(poseData[i])); bindFound++; break; }
+        places[b * 3] = w.m[12]; places[b * 3 + 1] = w.m[14]; places[b * 3 + 2] = w.m[13];  // Unity -> NM: (x, z, y)
+    }
+    [o appendFormat:@"bones under hips: %u (bind pose found for %d)\nmap:", n, bindFound];
+    for (uint32_t b = 0; b < n; b++) if (parts[b] >= 0) [o appendFormat:@" %@=%d", Name(bones[b]), parts[b]];
+
+    char report[2048] = {0};
+    int issues = nm_rig_check((int)n, parents, places, parts, report, sizeof report);
+    [o appendFormat:@"\nnm_rig_check: %d issue(s)\n%s\n", issues, report];
+    float joints[63] = {0};
+    if (nm_rig_joints((int)n, parents, places, parts, joints) < 0) {
+        char err[512] = {0};
+        nm_last_error(err, sizeof err);
+        [o appendFormat:@"nm_rig_joints error: %s\n", err];
+    } else {
+        [o appendString:@"21 joints (NM space, m):\n"];
+        for (int k = 0; k < 21; k++) [o appendFormat:@"  %2d (%.3f, %.3f, %.3f)\n", k, joints[k * 3], joints[k * 3 + 1], joints[k * 3 + 2]];
+    }
+    free(parents); free(parts); free(places);
 }
 
 static NSString *BuildDump(void) {
@@ -413,6 +537,7 @@ static NSString *BuildDump(void) {
         [o appendString:@"\n\nHierarchy (local positions):\n"];
         int lines = 0;
         DumpTree(o, tr, 0, &lines);
+        AppendRigReport(o, nb);
     }
 
     // Рівень: скільки колайдерів, яких типів, чи читаються меші (Delirium потрібні трикутники)
@@ -732,7 +857,7 @@ static NSString *BuildDump(void) {
     ApplyNeighbors();
     ApplyPlayer();
     ApplyTimeScale();
-    self.status.text = gLastPlayer ? @"Працює ✓" : @"Готово. Зайди в рівень";
+    self.status.text = [NSString stringWithFormat:@"%@ · Delirium v%d", gLastPlayer ? @"Працює ✓" : @"Готово. Зайди в рівень", nm_version()];
 }
 
 @end

@@ -7,20 +7,53 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
+
+      # Delirium (GPL-3.0): лише нативна частина з maxgyric/delirium-ios
+      - uses: actions/checkout@v4
+        with:
+          repository: maxgyric/delirium-ios
+          path: delirium
+          sparse-checkout: native
+
+      - name: Rust for the iPhone
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            delirium/native/target
+          key: cargo-drpanel-${{ hashFiles('delirium/native/Cargo.lock', 'delirium/native/**/Cargo.toml') }}
+          restore-keys: cargo-drpanel-
+
+      - name: libdelirium_ios.a
+        working-directory: delirium/native
+        run: |
+          echo "delirium-ios commit: $(git -C .. rev-parse --short HEAD)"
+          cargo build --release --locked -p delirium-ios --target aarch64-apple-ios
+          ls -la target/aarch64-apple-ios/release/libdelirium_ios.a
 
       - name: Compile dylib (arm64, iOS 15+)
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           xcrun -sdk iphoneos clang \
             -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
-            -dynamiclib -fobjc-arc -O2 -Wall \
+            -dynamiclib -fobjc-arc -O2 -Wall -Wl,-dead_strip \
             -framework UIKit -framework Foundation -framework CoreGraphics \
+            -framework Security -framework CoreFoundation -liconv -lc++ \
             -install_name @executable_path/Frameworks/DRPanel.dylib \
-            -o DRPanel.dylib Tweak.m
-          ldid -S DRPanel.dylib 2>/dev/null || codesign -f -s - DRPanel.dylib
+            -o DRPanel.dylib Tweak.m delirium/native/target/aarch64-apple-ios/release/libdelirium_ios.a
+          codesign -f -s - DRPanel.dylib
           file DRPanel.dylib
+          ls -la DRPanel.dylib
+          nm -gU DRPanel.dylib | grep -c " _nm_" || true
 
       - uses: actions/upload-artifact@v4
         with:
