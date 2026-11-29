@@ -16,7 +16,7 @@ jobs:
           xcrun -sdk iphoneos clang \
             -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -dynamiclib -fobjc-arc -O2 -Wall \
-            -framework UIKit -framework Foundation \
+            -framework UIKit -framework Foundation -framework CoreGraphics \
             -install_name @executable_path/Frameworks/DRPanel.dylib \
             -o DRPanel.dylib Tweak.m
           ldid -S DRPanel.dylib 2>/dev/null || codesign -f -s - DRPanel.dylib
