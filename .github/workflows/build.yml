@@ -46,7 +46,7 @@ jobs:
           xcrun -sdk iphoneos clang \
             -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
             -dynamiclib -fobjc-arc -O2 -Wall -Wl,-dead_strip \
-            -framework UIKit -framework Foundation -framework CoreGraphics \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers \
             -framework Security -framework CoreFoundation -liconv -lc++ \
             -install_name @executable_path/Frameworks/DRPanel.dylib \
             -o DRPanel.dylib Tweak.m delirium/native/target/aarch64-apple-ios/release/libdelirium_ios.a

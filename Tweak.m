@@ -4,6 +4,7 @@
 // В онлайн-режимі (PvP, Unity Netcode) панель автоматично вимикається.
 
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <dlfcn.h>
 #include <string.h>
 
@@ -582,6 +583,8 @@ static NSString *BuildDump(void) {
     return o;
 }
 
+#include "Ragdoll.inc.m"
+
 #pragma mark - UI
 
 @interface DRPassWindow : UIWindow @end
@@ -598,13 +601,15 @@ static NSString *BuildDump(void) {
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
 @end
 
-@interface DRPanel : NSObject
+@interface DRPanel : NSObject <UIDocumentPickerDelegate>
 @property (nonatomic, strong) DRPassWindow *window;
 @property (nonatomic, strong) UIButton *bubble;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) UILabel *status;
 @property (nonatomic, strong) NSMutableArray<UIControl *> *controls;
 @property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, strong) UIButton *ragdollButton;
+@property (nonatomic) CFTimeInterval lastFrame;
 @end
 
 @implementation DRPanel
@@ -750,6 +755,12 @@ static NSString *BuildDump(void) {
     [self.controls addObject:reset];
     y += 40;
 
+    self.ragdollButton = [self actionButton:@"Ragdoll сусіда" y:y action:@selector(ragdollTapped) to:p];
+    self.ragdollButton.backgroundColor = [UIColor colorWithRed:0.45 green:0.08 blue:0.08 alpha:1];
+    y += 40;
+    [self actionButton:@"Файли GTA IV…" y:y action:@selector(gtaTapped) to:p];
+    y += 40;
+
     UIButton *dump = [UIButton buttonWithType:UIButtonTypeSystem];
     dump.frame = CGRectMake(14, y, 252, 32);
     dump.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
@@ -804,6 +815,89 @@ static NSString *BuildDump(void) {
     l.text = [NSString stringWithFormat:@"%@: x%.2f", l.accessibilityHint, v];
 }
 
+- (UIButton *)actionButton:(NSString *)title y:(CGFloat)y action:(SEL)sel to:(UIView *)p {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(14, y, 252, 32);
+    b.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+    b.layer.cornerRadius = 8;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:b];
+    [self.controls addObject:b];
+    return b;
+}
+
+#pragma mark Ragdoll
+
+- (void)updateRagdollButton {
+    [self.ragdollButton setTitle:gDoll.active ? @"Підняти сусіда" : @"Ragdoll сусіда" forState:UIControlStateNormal];
+}
+
+- (void)gtaTapped {
+    UIDocumentPickerViewController *pk = [[UIDocumentPickerViewController alloc]
+        initForOpeningContentTypes:@[UTTypeFolder, UTTypeItem] asCopy:NO];
+    pk.allowsMultipleSelection = YES;
+    pk.delegate = self;
+    [self.window.rootViewController presentViewController:pk animated:YES completion:nil];
+    self.status.text = @"Вибери папку з GTAIV.exe / default.xex і файлами Delirium";
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSString *got = ImportGTAFiles(urls);
+    self.status.text = got.length ? [@"Скопійовано: " stringByAppendingString:got] : @"Потрібних файлів там немає";
+    [self prepareDelirium:nil];
+}
+
+// Ключ для default.xex (раз, з інтернету), потім запуск Delirium; then — що робити, коли готово.
+- (void)prepareDelirium:(void (^)(void))then {
+    NSString *exe = GameExeIn(DeliriumDataDir());
+    if (exe && NeedsXexKey(exe)) {
+        self.status.text = @"Беру ключ для default.xex (раз, з інтернету)…";
+        FetchXexKey(^(NSString *error) {
+            if (error) { self.status.text = [@"Ключ не отримано: " stringByAppendingString:error]; return; }
+            [self prepareDelirium:then];
+        });
+        return;
+    }
+    if (StartDelirium()) {
+        self.status.text = @"Delirium готова ✓";
+        if (then) then();
+    } else self.status.text = gDeliriumError;
+}
+
+- (void)ragdollTapped {
+    if (!gReady) return;
+    if (IsOnline()) { self.status.text = @"В онлайні ragdoll вимкнено"; return; }
+    if (gDoll.active) { GetUpDoll(); [self updateRagdollButton]; return; }
+    if (!gBaseBuild) {
+        if (!GameExeIn(DeliriumDataDir())) { [self gtaTapped]; return; }
+        [self prepareDelirium:^{ [self ragdollTapped]; }];
+        return;
+    }
+    Il2CppArray *ns = FindAll(gNeighborType);
+    if (!ns || il2cpp_array_length(ns) == 0) { self.status.text = @"Сусіда не знайдено — зайди в рівень"; return; }
+    Il2CppObject *nb = ArrayItems(ns)[0];
+    V3 dir = v3(0, 0, 1);
+    Il2CppArray *ps = FindAll(gPlayerType);
+    if (InitRagdollAPI() && ps && il2cpp_array_length(ps) > 0)
+        dir = vsub(TrPos(Invoke(mGetTransform, nb, NULL)), TrPos(Invoke(mGetTransform, ArrayItems(ps)[0], NULL)));
+    NSString *err = StartDoll(nb, dir);
+    if (err) { self.status.text = [@"Ragdoll: " stringByAppendingString:err]; return; }
+    self.lastFrame = 0;
+    gLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(dollFrame:)];
+    [gLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    self.status.text = @"Сусід у Delirium";
+    [self updateRagdollButton];
+}
+
+- (void)dollFrame:(CADisplayLink *)link {
+    CFTimeInterval dt = self.lastFrame > 0 ? link.timestamp - self.lastFrame : 1.0 / 60.0;
+    self.lastFrame = link.timestamp;
+    StepDoll(dt);
+    if (!gDoll.active) { [self updateRagdollButton]; self.status.text = @"Сусід піднявся"; }
+}
+
 - (void)dumpTapped {
     NSString *text = BuildDump();
     if (!text) { self.status.text = @"Гра ще не готова"; return; }
@@ -847,6 +941,7 @@ static NSString *BuildDump(void) {
             ApplyNeighbors(); ApplyPlayer(); ApplyTimeScale();  // повертаємо стандартні значення
             gWasOnline = YES;
         }
+        if (gDoll.active) { GetUpDoll(); [self updateRagdollButton]; }
         self.status.text = @"Онлайн-режим: панель вимкнена";
         [self setControlsEnabled:NO];
         return;
@@ -857,7 +952,11 @@ static NSString *BuildDump(void) {
     ApplyNeighbors();
     ApplyPlayer();
     ApplyTimeScale();
-    self.status.text = [NSString stringWithFormat:@"%@ · Delirium v%d", gLastPlayer ? @"Працює ✓" : @"Готово. Зайди в рівень", nm_version()];
+    if (gDoll.active) return;
+    static int quiet = 0;  // повідомлення кнопок не перетираються одразу
+    if (++quiet % 8 == 0)
+        self.status.text = [NSString stringWithFormat:@"%@ · Delirium %@", gLastPlayer ? @"Працює ✓" : @"Готово. Зайди в рівень",
+                                                                         gBaseBuild ? @"готова" : [NSString stringWithFormat:@"v%d", nm_version()]];
 }
 
 @end
