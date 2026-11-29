@@ -1,0 +1,528 @@
+// DRPanel — плаваюча панель для Dark Riddle (iOS, IL2CPP), лише для одиночного режиму.
+// Працює через експортований il2cpp API гри: код гри не патчиться,
+// тому dylib підходить для звичайного sideload без джейлбрейку.
+// В онлайн-режимі (PvP, Unity Netcode) панель автоматично вимикається.
+
+#import <UIKit/UIKit.h>
+#include <dlfcn.h>
+#include <string.h>
+
+#pragma mark - il2cpp API
+
+typedef void Il2CppDomain, Il2CppAssembly, Il2CppImage, Il2CppClass, Il2CppType,
+             MethodInfo, FieldInfo, Il2CppObject, Il2CppArray, Il2CppThread;
+
+static Il2CppDomain *(*il2cpp_domain_get)(void);
+static const Il2CppAssembly **(*il2cpp_domain_get_assemblies)(const Il2CppDomain *, size_t *);
+static const Il2CppImage *(*il2cpp_assembly_get_image)(const Il2CppAssembly *);
+static Il2CppClass *(*il2cpp_class_from_name)(const Il2CppImage *, const char *, const char *);
+static const MethodInfo *(*il2cpp_class_get_methods)(Il2CppClass *, void **);
+static const MethodInfo *(*il2cpp_class_get_method_from_name)(Il2CppClass *, const char *, int);
+static FieldInfo *(*il2cpp_class_get_field_from_name)(Il2CppClass *, const char *);
+static void (*il2cpp_field_get_value)(Il2CppObject *, FieldInfo *, void *);
+static void (*il2cpp_field_set_value)(Il2CppObject *, FieldInfo *, void *);
+static Il2CppObject *(*il2cpp_runtime_invoke)(const MethodInfo *, void *, void **, Il2CppObject **);
+static const Il2CppType *(*il2cpp_class_get_type)(Il2CppClass *);
+static Il2CppObject *(*il2cpp_type_get_object)(const Il2CppType *);
+static uint32_t (*il2cpp_method_get_param_count)(const MethodInfo *);
+static const Il2CppType *(*il2cpp_method_get_param)(const MethodInfo *, uint32_t);
+static const char *(*il2cpp_method_get_name)(const MethodInfo *);
+static char *(*il2cpp_type_get_name)(const Il2CppType *);
+static void (*il2cpp_free)(void *);
+static uint32_t (*il2cpp_array_length)(Il2CppArray *);
+static Il2CppClass *(*il2cpp_object_get_class)(Il2CppObject *);
+static void *(*il2cpp_object_unbox)(Il2CppObject *);
+static Il2CppThread *(*il2cpp_thread_attach)(Il2CppDomain *);
+
+#define RESOLVE(name) do { name = dlsym(RTLD_DEFAULT, #name); if (!name) return NO; } while (0)
+
+static BOOL ResolveAPI(void) {
+    RESOLVE(il2cpp_domain_get);
+    RESOLVE(il2cpp_domain_get_assemblies);
+    RESOLVE(il2cpp_assembly_get_image);
+    RESOLVE(il2cpp_class_from_name);
+    RESOLVE(il2cpp_class_get_methods);
+    RESOLVE(il2cpp_class_get_method_from_name);
+    RESOLVE(il2cpp_class_get_field_from_name);
+    RESOLVE(il2cpp_field_get_value);
+    RESOLVE(il2cpp_field_set_value);
+    RESOLVE(il2cpp_runtime_invoke);
+    RESOLVE(il2cpp_class_get_type);
+    RESOLVE(il2cpp_type_get_object);
+    RESOLVE(il2cpp_method_get_param_count);
+    RESOLVE(il2cpp_method_get_param);
+    RESOLVE(il2cpp_method_get_name);
+    RESOLVE(il2cpp_type_get_name);
+    RESOLVE(il2cpp_free);
+    RESOLVE(il2cpp_array_length);
+    RESOLVE(il2cpp_object_get_class);
+    RESOLVE(il2cpp_object_unbox);
+    RESOLVE(il2cpp_thread_attach);
+    return YES;
+}
+
+// Елементи Il2CppArray починаються після заголовка: klass, monitor, bounds, max_length.
+static inline Il2CppObject **ArrayItems(Il2CppArray *arr) {
+    return (Il2CppObject **)((char *)arr + 4 * sizeof(void *));
+}
+
+static Il2CppClass *FindClass(const char *ns, const char *name) {
+    Il2CppDomain *domain = il2cpp_domain_get();
+    if (!domain) return NULL;
+    size_t count = 0;
+    const Il2CppAssembly **asms = il2cpp_domain_get_assemblies(domain, &count);
+    for (size_t i = 0; i < count; i++) {
+        const Il2CppImage *img = il2cpp_assembly_get_image(asms[i]);
+        if (!img) continue;
+        Il2CppClass *k = il2cpp_class_from_name(img, ns, name);
+        if (k) return k;
+    }
+    return NULL;
+}
+
+// Метод з першим параметром заданого типу (щоб відрізнити від generic-перевантажень).
+static const MethodInfo *FindMethodWithParam(Il2CppClass *k, const char *name, uint32_t argc, const char *firstParamType) {
+    void *iter = NULL;
+    const MethodInfo *m;
+    while ((m = il2cpp_class_get_methods(k, &iter))) {
+        if (strcmp(il2cpp_method_get_name(m), name) != 0) continue;
+        if (il2cpp_method_get_param_count(m) != argc) continue;
+        if (!firstParamType) return m;
+        char *tn = il2cpp_type_get_name(il2cpp_method_get_param(m, 0));
+        BOOL ok = tn && strcmp(tn, firstParamType) == 0;
+        if (tn) il2cpp_free(tn);
+        if (ok) return m;
+    }
+    return NULL;
+}
+
+static Il2CppObject *Invoke(const MethodInfo *m, void *obj, void **args) {
+    if (!m) return NULL;
+    Il2CppObject *exc = NULL;
+    Il2CppObject *r = il2cpp_runtime_invoke(m, obj, args, &exc);
+    if (exc) { NSLog(@"[DRPanel] exception in %s", il2cpp_method_get_name(m)); return NULL; }
+    return r;
+}
+
+static Il2CppObject *GetObjField(Il2CppObject *obj, const char *name) {
+    if (!obj) return NULL;
+    FieldInfo *f = il2cpp_class_get_field_from_name(il2cpp_object_get_class(obj), name);
+    if (!f) return NULL;
+    Il2CppObject *v = NULL;
+    il2cpp_field_get_value(obj, f, &v);
+    return v;
+}
+
+static BOOL GetFloatField(Il2CppObject *obj, const char *name, float *out) {
+    if (!obj) return NO;
+    FieldInfo *f = il2cpp_class_get_field_from_name(il2cpp_object_get_class(obj), name);
+    if (!f) return NO;
+    il2cpp_field_get_value(obj, f, out);
+    return YES;
+}
+
+static void SetFloatField(Il2CppObject *obj, const char *name, float v) {
+    if (!obj) return;
+    FieldInfo *f = il2cpp_class_get_field_from_name(il2cpp_object_get_class(obj), name);
+    if (f) il2cpp_field_set_value(obj, f, &v);
+}
+
+#pragma mark - Game state
+
+static BOOL gReady = NO;
+static Il2CppClass *kNeighbor, *kPlayer, *kTime, *kNetworkManager;
+static const MethodInfo *mFindObjectsOfType, *mSetIgnorePlayer, *mDisableNeighborAI,
+                        *mStopAllEffects, *mGetTimeScale, *mSetTimeScale,
+                        *mNetSingleton, *mNetIsListening;
+static Il2CppObject *gNeighborType, *gPlayerType;
+
+// Налаштування з панелі
+static BOOL optInvisible = NO, optFreeze = NO, optNoEffects = NO;
+static float optSpeed = 1.0f, optJump = 1.0f, optTimeScale = 1.0f;
+
+// Що вже застосовано (щоб коректно вимикати)
+static BOOL appliedInvisible = NO, appliedFreeze = NO;
+static NSMutableSet<NSValue *> *gFrozenNeighbors;
+static void *gLastPlayer = NULL;
+static float gBaseSpeed = 0, gBaseJump = 0;
+static BOOL gWasOnline = NO;
+
+static BOOL InitGame(void) {
+    static BOOL apiResolved = NO;
+    if (!apiResolved) apiResolved = ResolveAPI();
+    if (!apiResolved) return NO;
+    Il2CppDomain *domain = il2cpp_domain_get();
+    if (!domain) return NO;
+    il2cpp_thread_attach(domain);
+
+    kPlayer = FindClass("Player", "PlayerControllerNew");
+    kNeighbor = FindClass("", "Neighbor");
+    Il2CppClass *kObject = FindClass("UnityEngine", "Object");
+    kTime = FindClass("UnityEngine", "Time");
+    if (!kPlayer || !kNeighbor || !kObject || !kTime) return NO;
+    kNetworkManager = FindClass("Unity.Netcode", "NetworkManager");
+
+    mFindObjectsOfType = FindMethodWithParam(kObject, "FindObjectsOfType", 1, "System.Type");
+    mSetIgnorePlayer = il2cpp_class_get_method_from_name(kNeighbor, "SetIgnorePlayer", 1);
+    mDisableNeighborAI = il2cpp_class_get_method_from_name(kNeighbor, "DisableNeighborAI", 1);
+    mStopAllEffects = il2cpp_class_get_method_from_name(kPlayer, "StopAllEffects", 0);
+    mGetTimeScale = il2cpp_class_get_method_from_name(kTime, "get_timeScale", 0);
+    mSetTimeScale = il2cpp_class_get_method_from_name(kTime, "set_timeScale", 1);
+    if (kNetworkManager) {
+        mNetSingleton = il2cpp_class_get_method_from_name(kNetworkManager, "get_Singleton", 0);
+        mNetIsListening = il2cpp_class_get_method_from_name(kNetworkManager, "get_IsListening", 0);
+    }
+    if (!mFindObjectsOfType) return NO;
+
+    gNeighborType = il2cpp_type_get_object(il2cpp_class_get_type(kNeighbor));
+    gPlayerType = il2cpp_type_get_object(il2cpp_class_get_type(kPlayer));
+    gFrozenNeighbors = [NSMutableSet set];
+    NSLog(@"[DRPanel] il2cpp ready");
+    return YES;
+}
+
+static Il2CppArray *FindAll(Il2CppObject *typeObj) {
+    void *args[] = { typeObj };
+    return (Il2CppArray *)Invoke(mFindObjectsOfType, NULL, args);
+}
+
+// Онлайн-режим: якщо NetworkManager слухає мережу, панель не діє.
+static BOOL IsOnline(void) {
+    if (!mNetSingleton || !mNetIsListening) return NO;
+    Il2CppObject *nm = Invoke(mNetSingleton, NULL, NULL);
+    if (!nm) return NO;
+    Il2CppObject *boxed = Invoke(mNetIsListening, nm, NULL);
+    return boxed ? *(bool *)il2cpp_object_unbox(boxed) : NO;
+}
+
+static float GetTimeScale(void) {
+    Il2CppObject *boxed = Invoke(mGetTimeScale, NULL, NULL);
+    return boxed ? *(float *)il2cpp_object_unbox(boxed) : 1.0f;
+}
+
+static void SetTimeScale(float v) {
+    void *args[] = { &v };
+    Invoke(mSetTimeScale, NULL, args);
+}
+
+static void ResetAll(void) {
+    optInvisible = optFreeze = optNoEffects = NO;
+    optSpeed = optJump = optTimeScale = 1.0f;
+}
+
+static void ApplyNeighbors(void) {
+    Il2CppArray *arr = FindAll(gNeighborType);
+    uint32_t n = arr ? il2cpp_array_length(arr) : 0;
+    Il2CppObject **items = arr ? ArrayItems(arr) : NULL;
+
+    // Невидимість: тримаємо увімкненою, поки стоїть галочка; один раз повертаємо при вимкненні.
+    if (optInvisible || appliedInvisible) {
+        bool v = optInvisible;
+        for (uint32_t i = 0; i < n; i++) {
+            void *args[] = { &v };
+            Invoke(mSetIgnorePlayer, items[i], args);
+        }
+        appliedInvisible = optInvisible;
+    }
+
+    // Заморозка: викликаємо для нових сусідів і один раз при вимкненні.
+    if (optFreeze) {
+        for (uint32_t i = 0; i < n; i++) {
+            NSValue *key = [NSValue valueWithPointer:items[i]];
+            if ([gFrozenNeighbors containsObject:key]) continue;
+            bool v = true;
+            void *args[] = { &v };
+            Invoke(mDisableNeighborAI, items[i], args);
+            [gFrozenNeighbors addObject:key];
+        }
+        appliedFreeze = YES;
+    } else if (appliedFreeze) {
+        for (uint32_t i = 0; i < n; i++) {
+            bool v = false;
+            void *args[] = { &v };
+            Invoke(mDisableNeighborAI, items[i], args);
+        }
+        [gFrozenNeighbors removeAllObjects];
+        appliedFreeze = NO;
+    }
+}
+
+static void ApplyPlayer(void) {
+    Il2CppArray *arr = FindAll(gPlayerType);
+    if (!arr || il2cpp_array_length(arr) == 0) { gLastPlayer = NULL; return; }
+    Il2CppObject *player = ArrayItems(arr)[0];
+
+    Il2CppObject *settings = GetObjField(player, "playerMovementSettings");
+    Il2CppObject *movement = GetObjField(player, "_movement");
+    Il2CppObject *jump = GetObjField(movement, "_playerMovementJump");
+
+    if (player != gLastPlayer) {  // новий рівень — запам'ятовуємо стандартні значення
+        gLastPlayer = player;
+        if (!GetFloatField(settings, "speed", &gBaseSpeed)) gBaseSpeed = 0;
+        if (!GetFloatField(jump, "_maxJumpHeight", &gBaseJump)) gBaseJump = 0;
+    }
+    if (gBaseSpeed > 0) SetFloatField(settings, "speed", gBaseSpeed * optSpeed);
+    if (gBaseJump > 0) SetFloatField(jump, "_maxJumpHeight", gBaseJump * optJump);
+
+    if (optNoEffects) Invoke(mStopAllEffects, player, NULL);
+}
+
+static void ApplyTimeScale(void) {
+    float cur = GetTimeScale();
+    // 0 означає паузу/меню гри — не чіпаємо.
+    if (cur > 0.0f && fabsf(cur - optTimeScale) > 0.01f) SetTimeScale(optTimeScale);
+}
+
+#pragma mark - UI
+
+@interface DRPassWindow : UIWindow @end
+@implementation DRPassWindow
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+    UIView *v = [super hitTest:p withEvent:e];
+    return (v == self || v == self.rootViewController.view) ? nil : v;
+}
+@end
+
+@interface DRRootVC : UIViewController @end
+@implementation DRRootVC
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAll; }
+@end
+
+@interface DRPanel : NSObject
+@property (nonatomic, strong) DRPassWindow *window;
+@property (nonatomic, strong) UIButton *bubble;
+@property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) NSMutableArray<UIControl *> *controls;
+@property (nonatomic, strong) NSTimer *timer;
+@end
+
+@implementation DRPanel
+
++ (instancetype)shared { static DRPanel *s; static dispatch_once_t t; dispatch_once(&t, ^{ s = [DRPanel new]; }); return s; }
+
+- (UIWindowScene *)scene {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class] && s.activationState == UISceneActivationStateForegroundActive)
+            return (UIWindowScene *)s;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class]) return (UIWindowScene *)s;
+    return nil;
+}
+
+- (void)start {
+    UIWindowScene *scene = [self scene];
+    if (!scene) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self start]; }); return; }
+
+    self.controls = [NSMutableArray array];
+    self.window = [[DRPassWindow alloc] initWithWindowScene:scene];
+    self.window.frame = scene.coordinateSpace.bounds;
+    self.window.windowLevel = UIWindowLevelAlert + 10;
+    self.window.backgroundColor = UIColor.clearColor;
+    DRRootVC *vc = [DRRootVC new];
+    vc.view.backgroundColor = UIColor.clearColor;
+    self.window.rootViewController = vc;
+    self.window.hidden = NO;
+
+    [self buildBubble];
+    [self buildPanel];
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+}
+
+- (void)buildBubble {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(20, 80, 52, 52);
+    b.layer.cornerRadius = 26;
+    b.backgroundColor = [UIColor colorWithRed:0.55 green:0.1 blue:0.1 alpha:0.85];
+    b.layer.borderColor = UIColor.whiteColor.CGColor;
+    b.layer.borderWidth = 1.5;
+    [b setTitle:@"DR" forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    [b addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+    [self.window.rootViewController.view addSubview:b];
+    self.bubble = b;
+}
+
+- (void)drag:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view;
+    CGPoint d = [g translationInView:v.superview];
+    CGRect bounds = v.superview.bounds;
+    CGPoint c = CGPointMake(v.center.x + d.x, v.center.y + d.y);
+    c.x = MAX(v.bounds.size.width / 2, MIN(bounds.size.width - v.bounds.size.width / 2, c.x));
+    c.y = MAX(v.bounds.size.height / 2, MIN(bounds.size.height - v.bounds.size.height / 2, c.y));
+    v.center = c;
+    [g setTranslation:CGPointZero inView:v.superview];
+}
+
+- (void)dragPanel:(UIPanGestureRecognizer *)g {
+    UIView *v = self.panel;
+    CGPoint d = [g translationInView:v.superview];
+    v.center = CGPointMake(v.center.x + d.x, v.center.y + d.y);
+    [g setTranslation:CGPointZero inView:v.superview];
+}
+
+- (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+
+- (UILabel *)label:(NSString *)t frame:(CGRect)f size:(CGFloat)s bold:(BOOL)bold {
+    UILabel *l = [[UILabel alloc] initWithFrame:f];
+    l.text = t;
+    l.textColor = UIColor.whiteColor;
+    l.font = bold ? [UIFont boldSystemFontOfSize:s] : [UIFont systemFontOfSize:s];
+    l.adjustsFontSizeToFitWidth = YES;
+    return l;
+}
+
+- (CGFloat)addSwitch:(NSString *)title tag:(NSInteger)tag y:(CGFloat)y to:(UIView *)p {
+    [p addSubview:[self label:title frame:CGRectMake(14, y, 190, 31) size:14 bold:NO]];
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(214, y, 51, 31)];
+    sw.tag = tag;
+    sw.onTintColor = [UIColor colorWithRed:0.75 green:0.15 blue:0.15 alpha:1];
+    [sw addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
+    [p addSubview:sw];
+    [self.controls addObject:sw];
+    return y + 40;
+}
+
+- (CGFloat)addSlider:(NSString *)title tag:(NSInteger)tag min:(float)mn max:(float)mx y:(CGFloat)y to:(UIView *)p {
+    UILabel *l = [self label:[NSString stringWithFormat:@"%@: x1.00", title] frame:CGRectMake(14, y, 250, 18) size:13 bold:NO];
+    l.tag = 1000 + tag;
+    l.accessibilityHint = title;
+    [p addSubview:l];
+    UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(14, y + 20, 252, 28)];
+    s.minimumValue = mn; s.maximumValue = mx; s.value = 1.0;
+    s.tag = tag;
+    s.minimumTrackTintColor = [UIColor colorWithRed:0.75 green:0.15 blue:0.15 alpha:1];
+    [s addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [p addSubview:s];
+    [self.controls addObject:s];
+    return y + 56;
+}
+
+- (void)buildPanel {
+    UIView *root = self.window.rootViewController.view;
+    UIView *p = [[UIView alloc] initWithFrame:CGRectMake(90, 30, 280, 0)];
+    p.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+    p.layer.cornerRadius = 14;
+    p.layer.borderColor = [UIColor colorWithRed:0.75 green:0.15 blue:0.15 alpha:1].CGColor;
+    p.layer.borderWidth = 1;
+    p.clipsToBounds = YES;
+
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 280, 40)];
+    header.backgroundColor = [UIColor colorWithRed:0.45 green:0.08 blue:0.08 alpha:1];
+    [header addSubview:[self label:@"Dark Riddle Panel" frame:CGRectMake(14, 0, 200, 40) size:16 bold:YES]];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(240, 4, 32, 32);
+    [close setTitle:@"✕" forState:UIControlStateNormal];
+    [close setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [close addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:close];
+    [header addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
+    [p addSubview:header];
+
+    CGFloat y = 50;
+    y = [self addSwitch:@"Невидимість для сусіда" tag:1 y:y to:p];
+    y = [self addSwitch:@"Заморозити сусіда" tag:2 y:y to:p];
+    y = [self addSwitch:@"Без оглушень і пасток" tag:3 y:y to:p];
+    y = [self addSlider:@"Швидкість гравця" tag:4 min:1 max:4 y:y to:p];
+    y = [self addSlider:@"Висота стрибка" tag:5 min:1 max:5 y:y to:p];
+    y = [self addSlider:@"Швидкість гри" tag:6 min:0.25 max:3 y:y to:p];
+
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    reset.frame = CGRectMake(14, y, 252, 32);
+    reset.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+    reset.layer.cornerRadius = 8;
+    [reset setTitle:@"Скинути все" forState:UIControlStateNormal];
+    [reset setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [reset addTarget:self action:@selector(resetTapped) forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:reset];
+    [self.controls addObject:reset];
+    y += 40;
+
+    self.status = [self label:@"Очікую запуск гри…" frame:CGRectMake(14, y, 252, 20) size:12 bold:NO];
+    self.status.textColor = [UIColor colorWithWhite:0.7 alpha:1];
+    [p addSubview:self.status];
+    y += 28;
+
+    CGRect f = p.frame; f.size.height = y; p.frame = f;
+    p.hidden = YES;
+    [root addSubview:p];
+    self.panel = p;
+    [root bringSubviewToFront:self.bubble];
+}
+
+- (void)switchChanged:(UISwitch *)s {
+    if (s.tag == 1) optInvisible = s.on;
+    if (s.tag == 2) optFreeze = s.on;
+    if (s.tag == 3) optNoEffects = s.on;
+    [self tick];
+}
+
+- (void)sliderChanged:(UISlider *)s {
+    float v = roundf(s.value * 20.0f) / 20.0f;  // крок 0.05
+    if (s.tag == 4) optSpeed = v;
+    if (s.tag == 5) optJump = v;
+    if (s.tag == 6) optTimeScale = v;
+    UILabel *l = (UILabel *)[self.panel viewWithTag:1000 + s.tag];
+    l.text = [NSString stringWithFormat:@"%@: x%.2f", l.accessibilityHint, v];
+}
+
+- (void)resetTapped {
+    ResetAll();
+    [self syncControls];
+    [self tick];
+}
+
+- (void)syncControls {
+    for (UIControl *c in self.controls) {
+        if ([c isKindOfClass:UISwitch.class]) [(UISwitch *)c setOn:NO animated:YES];
+        if ([c isKindOfClass:UISlider.class]) { [(UISlider *)c setValue:1.0 animated:YES]; [self sliderChanged:(UISlider *)c]; }
+    }
+}
+
+- (void)setControlsEnabled:(BOOL)en {
+    for (UIControl *c in self.controls) { c.enabled = en; c.alpha = en ? 1.0 : 0.4; }
+}
+
+- (void)tick {
+    if (!gReady) {
+        gReady = InitGame();
+        if (!gReady) { self.status.text = @"Очікую запуск гри…"; [self setControlsEnabled:NO]; return; }
+    }
+
+    if (IsOnline()) {
+        if (!gWasOnline) {
+            ResetAll();
+            [self syncControls];
+            ApplyNeighbors(); ApplyPlayer(); ApplyTimeScale();  // повертаємо стандартні значення
+            gWasOnline = YES;
+        }
+        self.status.text = @"Онлайн-режим: панель вимкнена";
+        [self setControlsEnabled:NO];
+        return;
+    }
+    gWasOnline = NO;
+    [self setControlsEnabled:YES];
+
+    ApplyNeighbors();
+    ApplyPlayer();
+    ApplyTimeScale();
+    self.status.text = gLastPlayer ? @"Працює ✓" : @"Готово. Зайди в рівень";
+}
+
+@end
+
+#pragma mark - Entry
+
+__attribute__((constructor)) static void DRPanelInit(void) {
+    __block id token = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *n) {
+        [NSNotificationCenter.defaultCenter removeObserver:token];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [[DRPanel shared] start];
+        });
+    }];
+}

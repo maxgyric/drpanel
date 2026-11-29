@@ -1,0 +1,28 @@
+name: Build DRPanel.dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile dylib (arm64, iOS 15+)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun -sdk iphoneos clang \
+            -arch arm64 -isysroot "$SDK" -miphoneos-version-min=15.0 \
+            -dynamiclib -fobjc-arc -O2 -Wall \
+            -framework UIKit -framework Foundation \
+            -install_name @executable_path/Frameworks/DRPanel.dylib \
+            -o DRPanel.dylib Tweak.m
+          ldid -S DRPanel.dylib 2>/dev/null || codesign -f -s - DRPanel.dylib
+          file DRPanel.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DRPanel
+          path: DRPanel.dylib
